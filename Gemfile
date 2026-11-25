@@ -4,6 +4,7 @@ ruby ">= 3.2"
 
 gem "sinatra", "~> 4.2"
 gem "puma"
+gem "faraday"
 gem "ruby-kafka"
 gem "avro_turf"
 gem "dotenv"
