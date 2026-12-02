@@ -5,12 +5,14 @@ require "net/http"
 require "securerandom"
 require "uri"
 require "webmock"
+require "deployagram/inbound"
+require "deployagram/kafka"
+require "deployagram/webmock"
 require_relative "../../lib/book_overflow/server"
 require_relative "../../lib/book_overflow/suggestion_publisher"
-require_relative "kafka_stack"
 
 # Shared by the BookOverflow service tests: the Kafka stack, the application server, ClassicBooks as a WebMock stub,
-# and a reader for the suggestions topic.
+# the recorded inbound call, and a reader for the suggestions topic.
 module BookOverflowSupport
   CLASSIC_BOOKS_URL = "http://classicbooks:8080".freeze
   SCHEMAS_PATH = File.expand_path("../../schemas", __dir__).freeze
@@ -19,6 +21,11 @@ module BookOverflowSupport
     "edition" => "Penguin Classics",
     "format" => "Paperback",
     "authors" => ["Jane Austen"],
+  }.freeze
+  # The Collector's Kafka settings: it reads records from the broker and the registry the stack starts.
+  LOGGER_ENVIRONMENT = {
+    "KAFKA_BROKER_LOCATION_MODE" => "RUNTIME",
+    "SCHEMA_REGISTRY_LOCATION_MODE" => "RUNTIME",
   }.freeze
 
   class << self
@@ -32,16 +39,24 @@ module BookOverflowSupport
       WebMock.enable!
       WebMock.disable_net_connect!(allow_localhost: true)
 
-      @stack = KafkaStack::Stack.start
+      logger = Deployagram::Minitest.environment.logger_client
+      @stack = Deployagram::Kafka::Stack.start
+      @stack.configure_collector(logger)
 
-      # A topic of its own for each run, so each run's records are its own.
-      @topic = "#{BookOverflow::SuggestionPublisher::DEFAULT_TOPIC}-#{SecureRandom.hex(4)}"
+      # The topic the application publishes to. Each run starts a new broker, so the topic starts empty.
+      @topic = BookOverflow::SuggestionPublisher::DEFAULT_TOPIC
       @kafka = Kafka.new(seed_brokers: [@stack.bootstrap_servers], client_id: "book-overflow-tests",
                          logger: Logger.new(nil))
       @kafka.create_topic(@topic, num_partitions: 1, replication_factor: 1)
 
-      @publisher = BookOverflow::SuggestionPublisher.new(brokers: [@stack.bootstrap_servers],
-                                                         registry_url: @stack.schema_registry_url, topic: @topic)
+      Deployagram::WebMock.record(logger, caller: "BookOverflow", callees: { "classicbooks:8080" => "ClassicBooks" })
+
+      @publisher = BookOverflow::SuggestionPublisher.new(
+        brokers: [@stack.bootstrap_servers],
+        registry_url: @stack.schema_registry_url,
+        topic: @topic,
+        on_acknowledged: ->(topic) { record_produced(logger, topic) },
+      )
       @server = BookOverflow::Server.new(classic_books_url: CLASSIC_BOOKS_URL, publisher: @publisher).start
     end
 
@@ -75,13 +90,22 @@ module BookOverflowSupport
       nil
     end
 
-    # The offsets written to the topic from the given offset.
+    # Messages written to the topic from the given offset, as their offsets.
     def offsets_written_since(from_offset)
       @kafka.fetch_messages(topic: @topic, partition: 0, offset: from_offset, max_wait_time: 2).map(&:offset)
     end
+
+    private
+
+    # Called once the broker has acknowledged a record. The record's offset is the last one on the topic, since each run
+    # starts a new broker with an empty topic.
+    def record_produced(logger, topic)
+      Deployagram::Kafka.record_produced(logger, producing_app: "BookOverflow", topic: topic, partition: 0,
+                                         offset: @kafka.last_offset_for(topic, 0))
+    end
   end
 
-  # Helpers for a test: the stub for ClassicBooks, and the call to BookOverflow.
+  # Helpers for a test: the stub for ClassicBooks, the call to BookOverflow, and the recorded inbound call.
   module Helpers
     def book_overflow_url
       "http://localhost:#{BookOverflow::Server::DEFAULT_PORT}"
@@ -92,11 +116,13 @@ module BookOverflowSupport
         .to_return(status: 200, body: BOOK.to_json, headers: { "Content-Type" => "application/json" })
     end
 
-    # Calls BookOverflow over HTTP, as AppA does.
+    # Calls BookOverflow over HTTP, as AliceA does, and records that call, since no Proxy sees it.
     def get_suggestion(email: nil)
       uri = URI("#{book_overflow_url}/BookOverflow/suggestion")
       uri.query = URI.encode_www_form(email: email) if email
-      Net::HTTP.get_response(uri)
+      # Deployagram::Inbound records the request before the call and the response after it.
+      Deployagram::Inbound.call(Deployagram::Minitest.environment.logger_client,
+                                caller: "ORG_ctm_01m1q5r0gwedsnynkkgtwywrxj:AliceA", callee: "BookOverflow", uri: uri)
     end
   end
 end
